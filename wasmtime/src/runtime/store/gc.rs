@@ -73,6 +73,17 @@ impl<T> Store<T> {
         self.inner.gc_heap_capacity()
     }
 
+    /// Ask the garbage collector to keep the GC heap's resident memory near
+    /// `bytes`, collecting more often once the heap outgrows it. The heap still
+    /// grows as far as live data needs. Only the copying collector honors this.
+    ///
+    /// Does nothing if the GC heap has not been initialized yet.
+    pub fn set_gc_heap_budget(&mut self, bytes: u32) {
+        if let Some(gc_store) = self.inner.gc_store.as_mut() {
+            gc_store.gc_heap.get_mut().set_budget(bytes);
+        }
+    }
+
     /// Manually grow the GC heap by at least `bytes` bytes.
     ///
     /// This method will attempt to increase the size of the GC heap used for GC
@@ -507,12 +518,21 @@ impl StoreOpaque {
                             "Grow GC heap first, collecting if growth failed, then retrying"
                         );
 
+                        // Growing collects first in this case, so a failure to grow
+                        // needn't collect again.
+                        let grow_collects = store
+                            .gc_store
+                            .as_ref()
+                            .is_some_and(|gc| gc.gc_heap.get().needs_gc_before_next_growth());
+
                         if let Err(e) = store
                             .grow_gc_heap(limiter.as_deref_mut(), bytes_needed.max(1), asyncness)
                             .await
                         {
                             log::trace!("growing GC heap failed: {e}");
-                            store.gc(limiter, None, None, asyncness).await?;
+                            if !grow_collects {
+                                store.gc(limiter, None, None, asyncness).await?;
+                            }
                         }
 
                         alloc_func(&mut store, value)

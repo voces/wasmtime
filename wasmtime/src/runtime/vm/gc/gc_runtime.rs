@@ -359,6 +359,10 @@ pub unsafe trait GcHeap: 'static + Send + Sync {
     ////////////////////////////////////////////////////////////////////////////
     // Garbage Collection Methods
 
+    /// Ask the collector to keep its resident memory near `bytes`, collecting more
+    /// often to do so. A collector may ignore it.
+    fn set_budget(&mut self, _bytes: u32) {}
+
     /// Get the total number of bytes currently allocated (live or
     /// dead-but-not-collected) in this heap.
     ///
