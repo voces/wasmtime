@@ -233,6 +233,17 @@ fn round_down_heap_capacity(current_length: usize) -> u32 {
     len & !(2 * ALIGN - 1)
 }
 
+/// The least room a collection leaves before the next one under a budget, whatever
+/// survives.
+const MIN_COLLECTION_GAP: u32 = 200 << 20;
+
+/// The largest allocation that waits for a collection at the budget; a larger one
+/// moves the point where the collection is due past itself.
+const MAX_BUDGETED_ALLOC: u32 = 256 << 10;
+
+/// The size and alignment of a huge page.
+const HUGE_PAGE: usize = 2 << 20;
+
 /// A copying (semi-space) heap.
 struct CopyingHeap {
     /// For every type that we have allocated in this heap, how do we trace it?
@@ -259,6 +270,14 @@ struct CopyingHeap {
 
     /// The start of the active semi-space.
     active_space_start: u32,
+
+    /// How much of the heap the active space and the next collection's survivors may
+    /// use together, if the embedder set it (`Store::set_gc_heap_budget`).
+    budget: Option<u32>,
+
+    /// The active semi-space's real end while `active_space_end` stands below it,
+    /// where the next collection is due (`apply_budget`).
+    unbudgeted_end: Option<u32>,
 
     /// The start of the idle semi-space.
     idle_space_start: u32,
@@ -298,6 +317,8 @@ impl CopyingHeap {
             vmmemory: None,
             vmctx_data: VMCopyingHeapDataCell::default(),
             active_space_start: 0,
+            budget: None,
+            unbudgeted_end: None,
             idle_space_start: 0,
             idle_space_end: 0,
             worklist_ptr: 0,
@@ -339,7 +360,67 @@ impl CopyingHeap {
         self.reset_bump_ptr();
     }
 
+    /// Lower the active space's end to where `budget` makes the next collection due.
+    /// Call only right after a collection, when `bump_ptr` marks the survivors' end.
+    fn apply_budget(&mut self) {
+        debug_assert!(self.unbudgeted_end.is_none());
+        let Some(budget) = self.budget else { return };
+        let end = self.active_space_end();
+        let live = self.bump_ptr() - self.active_space_start;
+        let gap = budget
+            .saturating_sub(live.saturating_mul(2))
+            .max(MIN_COLLECTION_GAP);
+        // `gap` and `bump_ptr` are both multiples of `ALIGN`.
+        let due = self.bump_ptr().saturating_add(gap / ALIGN * ALIGN);
+        if due < end {
+            self.unbudgeted_end = Some(end);
+            self.set_active_space_end(due);
+        }
+    }
+
+    /// Put the active space's real end back.
+    fn lift_budget(&mut self) {
+        if let Some(end) = self.unbudgeted_end.take() {
+            self.set_active_space_end(end);
+        }
+    }
+
+    /// Give idle pages back to the OS after a collection that emptied `used` bytes
+    /// of the idle space, so that both spaces stay within `budget` until the next one.
+    /// Call after `apply_budget`. What the next collection's survivors will need, if
+    /// as much survives as now, stays.
+    #[cfg(target_os = "linux")]
+    fn release_idle_pages(&mut self, used: u32) {
+        let Some(budget) = self.budget else { return };
+        let live = self.bump_ptr() - self.active_space_start;
+        let active = self.active_space_end() - self.active_space_start;
+        let keep = budget.saturating_sub(active).max(live);
+        if used <= keep {
+            return;
+        }
+        let start = usize::try_from(self.idle_space_start).unwrap();
+        let from = (start + usize::try_from(keep).unwrap()).next_multiple_of(HUGE_PAGE);
+        let to = usize::try_from(self.idle_space_end).unwrap() & !(HUGE_PAGE - 1);
+        if from >= to {
+            return;
+        }
+        let pages = &mut self.heap_slice_mut()[from..to];
+        // Safety: nothing in the idle space is reachable, and a page reads as zero
+        // after this. Failure leaves the pages resident, which is harmless.
+        let _ = unsafe {
+            rustix::mm::madvise(
+                pages.as_mut_ptr().cast(),
+                pages.len(),
+                rustix::mm::Advice::LinuxDontNeed,
+            )
+        };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn release_idle_pages(&mut self, _used: u32) {}
+
     fn resize_semi_spaces(&mut self) {
+        self.lift_budget();
         debug_assert_eq!(
             self.active_space_end() - self.active_space_start,
             self.idle_space_end - self.idle_space_start,
@@ -402,7 +483,11 @@ impl CopyingHeap {
         let result = self.bump_ptr();
         let new_bump_ptr = result.checked_add(size)?;
         if new_bump_ptr > self.active_space_end() {
-            return None;
+            if size <= MAX_BUDGETED_ALLOC || self.unbudgeted_end.is_none_or(|end| new_bump_ptr > end)
+            {
+                return None;
+            }
+            self.set_active_space_end(new_bump_ptr);
         }
 
         self.set_bump_ptr(new_bump_ptr);
@@ -704,6 +789,8 @@ unsafe impl GcHeap for CopyingHeap {
             vmmemory,
             vmctx_data: _,
             active_space_start,
+            budget,
+            unbudgeted_end,
             idle_space_start,
             idle_space_end,
             worklist_ptr,
@@ -715,6 +802,8 @@ unsafe impl GcHeap for CopyingHeap {
         *no_gc_count = 0;
         *vmmemory = None;
         *active_space_start = 0;
+        *budget = None;
+        *unbudgeted_end = None;
         *idle_space_start = 0;
         *idle_space_end = 0;
         *worklist_ptr = 0;
@@ -940,12 +1029,17 @@ unsafe impl GcHeap for CopyingHeap {
             .length)
     }
 
+    fn set_budget(&mut self, bytes: u32) {
+        self.budget = Some(bytes);
+    }
+
     fn allocated_bytes(&self) -> usize {
         usize::try_from(self.bump_ptr() - self.active_space_start).unwrap()
     }
 
     fn allocatable_bytes(&self) -> usize {
-        usize::try_from(self.active_space_end() - self.active_space_start).unwrap()
+        let end = self.unbudgeted_end.unwrap_or(self.active_space_end());
+        usize::try_from(end - self.active_space_start).unwrap()
     }
 
     fn gc<'a, 'b>(
@@ -962,6 +1056,7 @@ unsafe impl GcHeap for CopyingHeap {
             trace_state,
             heap: self,
             phase: CopyingCollectionPhase::ProcessRoots,
+            from_space_used: 0,
         })
     }
 
@@ -992,10 +1087,25 @@ unsafe impl GcHeap for CopyingHeap {
         // scratch.
         if self.active_space_end() == 0 && self.idle_space_end == 0 {
             self.initialize_semi_spaces();
-        } else {
+        } else if delta_bytes_grown > 0 {
             // Otherwise the memory was grown: try to resize the semi-spaces
             // accordingly.
             self.resize_semi_spaces();
+        }
+
+        // Past the budget, collections release pages and fault them in again, which
+        // costs least in huge pages. Below it they made some programs slower.
+        #[cfg(target_os = "linux")]
+        if self.budget.is_some_and(|budget| self.capacity() > budget) {
+            let heap = self.heap_slice_mut();
+            // Safety: advice on this heap's own mapping; failure changes nothing.
+            let _ = unsafe {
+                rustix::mm::madvise(
+                    heap.as_mut_ptr().cast(),
+                    heap.len(),
+                    rustix::mm::Advice::LinuxHugepage,
+                )
+            };
         }
 
         // Poison the newly-grown region.
@@ -1026,6 +1136,8 @@ struct CopyingCollection<'a, 'b> {
     trace_state: &'a mut GcStoreTraceState<'b>,
     heap: &'a mut CopyingHeap,
     phase: CopyingCollectionPhase,
+    /// The bytes allocated in the space this collection evacuates.
+    from_space_used: u32,
 }
 
 enum CopyingCollectionPhase {
@@ -1067,6 +1179,8 @@ impl CopyingCollection<'_, '_> {
                 || self.heap.idle_space_end <= self.heap.active_space_start
         );
 
+        self.heap.lift_budget();
+        self.from_space_used = self.heap.bump_ptr() - self.heap.active_space_start;
         self.heap.flip();
         self.heap.initialize_worklist();
 
@@ -1167,6 +1281,9 @@ impl CopyingCollection<'_, '_> {
             self.heap.idle_space_end - self.heap.idle_space_start,
             "the active and idle spaces should be the same size"
         );
+
+        self.heap.apply_budget();
+        self.heap.release_idle_pages(self.from_space_used);
 
         if cfg!(gc_zeal) {
             let idle_start = usize::try_from(self.heap.idle_space_start).unwrap();
