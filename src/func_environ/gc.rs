@@ -1369,30 +1369,45 @@ pub fn translate_ref_test(
     // Otherwise, in the general case, we need to inspect our given object's
     // actual type, which also requires null-checking and i31-checking it.
 
-    let is_any_hierarchy = test_ty.heap_type.top() == WasmHeapTopType::Any;
+    // A value whose static type is already a struct or an array is never an
+    // `i31`, so only the other types of the `any` hierarchy need that check.
+    let may_be_i31 = test_ty.heap_type.top() == WasmHeapTopType::Any
+        && !matches!(
+            val_ty.heap_type,
+            WasmHeapType::Struct
+                | WasmHeapType::ConcreteStruct(_)
+                | WasmHeapType::Array
+                | WasmHeapType::ConcreteArray(_)
+        );
 
-    let non_null_block = builder.create_block();
-    let non_null_non_i31_block = builder.create_block();
-    let continue_block = builder.create_block();
+    // Each check that can answer early jumps here with its result. A non-null
+    // struct or array needs neither, and its result is the header comparison.
+    let continue_block =
+        (val_ty.nullable || may_be_i31).then(|| builder.create_block());
 
-    // Current block: check if the reference is null and branch appropriately.
-    let is_null = func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
-    let result_when_is_null = builder
-        .ins()
-        .iconst(ir::types::I32, test_ty.nullable as i64);
-    builder.ins().brif(
-        is_null,
-        continue_block,
-        &[result_when_is_null.into()],
-        non_null_block,
-        &[],
-    );
+    // Check if the reference is null and branch appropriately.
+    if val_ty.nullable {
+        let non_null_block = builder.create_block();
+        let is_null = func_env.translate_ref_is_null(builder.cursor(), val, val_ty)?;
+        let result_when_is_null = builder
+            .ins()
+            .iconst(ir::types::I32, test_ty.nullable as i64);
+        builder.ins().brif(
+            is_null,
+            continue_block.unwrap(),
+            &[result_when_is_null.into()],
+            non_null_block,
+            &[],
+        );
+        builder.seal_block(non_null_block);
+        builder.switch_to_block(non_null_block);
+        log::trace!("translate_ref_test: non-null ref block");
+    }
 
-    // Non-null block: We know the GC ref is non-null, but we need to also check
-    // for `i31` references that don't point to GC objects.
-    builder.switch_to_block(non_null_block);
-    log::trace!("translate_ref_test: non-null ref block");
-    if is_any_hierarchy {
+    // We know the GC ref is non-null, but we may need to also check for `i31`
+    // references that don't point to GC objects.
+    if may_be_i31 {
+        let non_i31_block = builder.create_block();
         let i31_mask = builder.ins().iconst(
             ir::types::I32,
             i64::from(wasmtime_environ::I31_DISCRIMINANT),
@@ -1409,22 +1424,18 @@ pub fn translate_ref_test(
         );
         builder.ins().brif(
             is_i31,
-            continue_block,
+            continue_block.unwrap(),
             &[result_when_is_i31.into()],
-            non_null_non_i31_block,
+            non_i31_block,
             &[],
         );
-    } else {
-        // If we aren't testing the `any` hierarchy, the reference cannot be an
-        // `i31ref`. Jump directly to the non-null and non-i31 block; rely on
-        // branch folding during lowering to clean this up.
-        builder.ins().jump(non_null_non_i31_block, &[]);
+        builder.seal_block(non_i31_block);
+        builder.switch_to_block(non_i31_block);
     }
 
-    // Non-null and non-i31 block: Read the actual `VMGcKind` or
+    // Neither null nor an `i31`: Read the actual `VMGcKind` or
     // `VMSharedTypeIndex` out of the object's header and check whether it
     // matches the expected type.
-    builder.switch_to_block(non_null_non_i31_block);
     log::trace!("translate_ref_test: non-null and non-i31 ref block");
     let check_header_kind = |func_env: &mut FuncEnvironment<'_>,
                              builder: &mut FunctionBuilder,
@@ -1502,7 +1513,7 @@ pub fn translate_ref_test(
                     kind_matches,
                     kind_matches_block,
                     &[],
-                    continue_block,
+                    continue_block.unwrap(),
                     &[zero.into()],
                 );
                 builder.seal_block(kind_matches_block);
@@ -1560,16 +1571,19 @@ pub fn translate_ref_test(
             return stack_switching_unsupported();
         }
     };
-    builder.ins().jump(continue_block, &[result.into()]);
 
     // Control flow join point with the result.
-    builder.switch_to_block(continue_block);
-    let result = builder.append_block_param(continue_block, ir::types::I32);
+    let result = match continue_block {
+        Some(continue_block) => {
+            builder.ins().jump(continue_block, &[result.into()]);
+            builder.switch_to_block(continue_block);
+            let result = builder.append_block_param(continue_block, ir::types::I32);
+            builder.seal_block(continue_block);
+            result
+        }
+        None => result,
+    };
     log::trace!("translate_ref_test(..) -> {result:?}");
-
-    builder.seal_block(non_null_block);
-    builder.seal_block(non_null_non_i31_block);
-    builder.seal_block(continue_block);
 
     Ok(result)
 }
