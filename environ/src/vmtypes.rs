@@ -1040,7 +1040,7 @@ macro_rules! for_each_vm_type {
             /// therefore one alias region: splitting them would let Cranelift
             /// forward a stale kind across a reserved-bits store.
             #[derive(Debug, Clone, Copy)]
-            #[repr(C, align(8))]
+            #[repr(C, align(4))]
             #[snake_name = vm_gc_header]
             pub struct VMGcHeader {
                 /// The object's `VMGcKind` and 27 bits of space reserved for
