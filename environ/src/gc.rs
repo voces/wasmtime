@@ -59,7 +59,7 @@ pub const I31_DISCRIMINANT: u32 = 1;
 pub const VM_GC_HEADER_SIZE: u32 = 8;
 
 /// The minimum alignment of the `VMGcHeader` in bytes.
-pub const VM_GC_HEADER_ALIGN: u32 = 8;
+pub const VM_GC_HEADER_ALIGN: u32 = 4;
 
 /// The offset of the `VMGcKind` field in the `VMGcHeader`.
 pub const VM_GC_HEADER_KIND_OFFSET: u32 = 0;
