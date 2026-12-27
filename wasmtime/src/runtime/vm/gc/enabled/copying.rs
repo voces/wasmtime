@@ -20,10 +20,11 @@ use crate::runtime::vm::{
 };
 use crate::{Engine, bail_bug, prelude::*};
 use core::{
-    alloc::Layout, any::Any, mem, num::NonZeroU32, ptr::NonNull, sync::atomic::AtomicUsize,
+    alloc::Layout, any::Any, mem, num::NonZeroU32, ptr, ptr::NonNull, sync::atomic::AtomicUsize,
 };
 use wasmtime_environ::copying::{
-    ALIGN, ARRAY_LENGTH_OFFSET, CopyingTypeLayouts, HEADER_COPIED_BIT, HEADER_SIZE, InlineTraceInfo,
+    ALIGN, ARRAY_LENGTH_OFFSET, CopyingTypeLayouts, FORWARDING_REF_OFFSET, HEADER_COPIED_BIT,
+    HEADER_SIZE, InlineTraceInfo, MIN_OBJECT_SIZE,
 };
 use wasmtime_environ::{
     GcArrayLayout, GcStructLayout, GcTypeLayouts, POISON, VMGcKind, VMSharedTypeIndex, gc_assert,
@@ -483,7 +484,8 @@ impl CopyingHeap {
         let result = self.bump_ptr();
         let new_bump_ptr = result.checked_add(size)?;
         if new_bump_ptr > self.active_space_end() {
-            if size <= MAX_BUDGETED_ALLOC || self.unbudgeted_end.is_none_or(|end| new_bump_ptr > end)
+            if size <= MAX_BUDGETED_ALLOC
+                || self.unbudgeted_end.is_none_or(|end| new_bump_ptr > end)
             {
                 return None;
             }
@@ -564,6 +566,182 @@ impl CopyingHeap {
         debug_assert!(self.worklist_ptr <= self.bump_ptr());
 
         Ok(Some(result))
+    }
+
+    /// Scan up to `limit` grey objects from the front of the worklist, copying
+    /// their children, and return how many were scanned.
+    ///
+    /// This is a fast path for the bulk of a collection, with the same effect
+    /// as popping and `scan`ning each object. It stops at the first object
+    /// whose trace info is out of line, which the caller scans instead.
+    ///
+    /// The heap's contents are untrusted, so every index read from it is checked
+    /// before it is used.
+    fn drain_inline(&mut self, limit: usize) -> Result<usize> {
+        const OBJECT_SIZE_OFFSET: usize = wasmtime_environ::VM_GC_HEADER_SIZE as usize;
+        const FORWARDING: usize = FORWARDING_REF_OFFSET as usize;
+        const FIELDS: usize = HEADER_SIZE as usize;
+        const REF_SIZE: usize = mem::size_of::<u32>();
+        const WORD: usize = mem::size_of::<u64>();
+        const _: () = assert!(ALIGN as usize % WORD == 0);
+
+        // An empty heap may have no memory at all.
+        if self.worklist_ptr >= self.bump_ptr() {
+            return Ok(0);
+        }
+
+        let (base, len) = {
+            let heap = self.heap_slice_mut();
+            (heap.as_mut_ptr(), heap.len())
+        };
+        let read = |index: usize| -> Result<u32> {
+            if index > len - REF_SIZE {
+                bail_bug!("corrupt gc heap");
+            }
+            // Safety: the read is in bounds, and any bits are a valid `u32`.
+            Ok(unsafe { base.add(index).cast::<u32>().read_unaligned() })
+        };
+        let write = |index: usize, value: u32| -> Result<()> {
+            if index > len - REF_SIZE {
+                bail_bug!("corrupt gc heap");
+            }
+            // Safety: the write is in bounds.
+            unsafe { base.add(index).cast::<u32>().write_unaligned(value) }
+            Ok(())
+        };
+
+        let idle_start = usize::try_from(self.idle_space_start)?;
+        let idle_end = usize::try_from(self.idle_space_end)?;
+        let active_end = usize::try_from(self.active_space_end())?;
+        assert!(len >= REF_SIZE && idle_end <= len && active_end <= len);
+
+        let mut object = usize::try_from(self.worklist_ptr)?;
+        let mut bump = usize::try_from(self.bump_ptr())?;
+        let mut scanned = 0;
+
+        while scanned < limit && object < bump {
+            let kind = read(object)?;
+            let size = usize::try_from(read(object + OBJECT_SIZE_OFFSET)?)?;
+            if size < MIN_OBJECT_SIZE as usize {
+                bail_bug!("corrupt gc heap");
+            }
+
+            // The fields still to scan: `bits` for a struct, and the slots from
+            // `next` to `end` for an array.
+            let mut bits = 0;
+            let mut next = object + FIELDS + REF_SIZE;
+            let mut end = next;
+            match InlineTraceInfo::decode(kind & VMGcKind::UNUSED_MASK) {
+                InlineTraceInfo::OutOfLine => break,
+                InlineTraceInfo::Struct { gc_ref_bitmap } => bits = gc_ref_bitmap,
+                InlineTraceInfo::Array { elems_are_gc_refs } => {
+                    if elems_are_gc_refs {
+                        let length = usize::try_from(read(object + FIELDS)?)?;
+                        if length > (len - next) / REF_SIZE {
+                            bail_bug!("corrupt gc heap");
+                        }
+                        end = next + length * REF_SIZE;
+                    }
+                }
+            }
+
+            loop {
+                let slot = if bits != 0 {
+                    let index = usize::try_from(bits.trailing_zeros())?;
+                    bits &= bits - 1;
+                    object + FIELDS + index * REF_SIZE
+                } else if next < end {
+                    next += REF_SIZE;
+                    next - REF_SIZE
+                } else {
+                    break;
+                };
+
+                // References inside objects are little endian.
+                let raw = u32::from_le(read(slot)?);
+                let Some(child_ref) = VMGcRef::from_raw_u32(raw) else {
+                    continue;
+                };
+                if child_ref.is_i31() {
+                    continue;
+                }
+                let child = usize::try_from(raw)?;
+                let child_kind = read(child)?;
+
+                if child_kind & HEADER_COPIED_BIT != 0 {
+                    write(slot, read(child + FORWARDING)?.to_le())?;
+                    continue;
+                }
+
+                // An `externref` also joins the active space's list.
+                if child_kind & VMGcKind::MASK == VMGcKind::ExternRef.as_u32() {
+                    self.set_bump_ptr(u32::try_from(bump)?);
+                    let copied = self.forward(&child_ref)?;
+                    bump = usize::try_from(self.bump_ptr())?;
+                    write(slot, copied.as_raw_u32().to_le())?;
+                    continue;
+                }
+
+                let child_size = usize::try_from(read(child + OBJECT_SIZE_OFFSET)?)?;
+                if child < idle_start
+                    || child >= idle_end
+                    || child_size > idle_end - child
+                    || child_size > active_end - bump
+                    || child_size < MIN_OBJECT_SIZE as usize
+                    || child_size % WORD != 0
+                {
+                    bail_bug!("corrupt gc heap");
+                }
+
+                // Safety: the source lies in the idle space and the destination
+                // in the active one, so both are in bounds and can't overlap.
+                unsafe {
+                    let from = base.add(child);
+                    let to = base.add(bump);
+                    if child_size <= 64 {
+                        // Most objects are a few words, which is less than a
+                        // call to `memcpy` costs.
+                        for at in (0..child_size).step_by(WORD) {
+                            let word = from.add(at).cast::<u64>().read_unaligned();
+                            to.add(at).cast::<u64>().write_unaligned(word);
+                        }
+                    } else {
+                        ptr::copy_nonoverlapping(from, to, child_size);
+                    }
+                }
+
+                // The copy is scanned later, and by then its children should be
+                // in cache.
+                #[cfg(target_arch = "x86_64")]
+                if let InlineTraceInfo::Struct { gc_ref_bitmap } =
+                    InlineTraceInfo::decode(child_kind & VMGcKind::UNUSED_MASK)
+                {
+                    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    let mut bits = gc_ref_bitmap;
+                    while bits != 0 {
+                        let index = usize::try_from(bits.trailing_zeros())?;
+                        bits &= bits - 1;
+                        let target = read(bump + FIELDS + index * REF_SIZE)?;
+                        let target = base.wrapping_add(usize::try_from(target)?);
+                        // Safety: a prefetch of any address is only a hint.
+                        unsafe { _mm_prefetch::<_MM_HINT_T0>(target.cast()) };
+                    }
+                }
+
+                let copied = u32::try_from(bump)?;
+                write(child, child_kind | HEADER_COPIED_BIT)?;
+                write(child + FORWARDING, copied)?;
+                write(slot, copied.to_le())?;
+                bump += child_size;
+            }
+
+            object += size;
+            scanned += 1;
+            self.worklist_ptr = u32::try_from(object)?;
+        }
+
+        self.set_bump_ptr(u32::try_from(bump)?);
+        Ok(scanned)
     }
 
     /// Insert `gc_ref`, which points to a grey object, into the worklist.
@@ -1208,6 +1386,7 @@ impl CopyingCollection<'_, '_> {
                 if count >= OBJECTS_PER_INCREMENT {
                     break true;
                 }
+                count += self.heap.drain_inline(OBJECTS_PER_INCREMENT - count)?;
                 match self.heap.worklist_pop()? {
                     Some(gc_ref) => {
                         debug_assert!(self.heap.is_in_active_space(gc_ref.heap_index()?.get()));
