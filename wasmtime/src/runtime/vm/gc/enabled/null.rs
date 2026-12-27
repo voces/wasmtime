@@ -409,9 +409,9 @@ mod tests {
             (wasmtime_environ::null::HEADER_SIZE as usize),
             core::mem::size_of::<VMGcHeader>()
         );
-        assert_eq!(
-            (wasmtime_environ::null::HEADER_ALIGN as usize),
-            core::mem::align_of::<VMGcHeader>()
+        // The bump allocator enforces `HEADER_ALIGN`, so the header may need less.
+        assert!(
+            core::mem::align_of::<VMGcHeader>() <= wasmtime_environ::null::HEADER_ALIGN as usize,
         );
     }
 
